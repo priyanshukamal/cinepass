@@ -1,31 +1,85 @@
+
 name: CinePass CI
- 
+
 on:
   push:
-    branches: [develop]
+    branches: [develop, main]
   pull_request:
-    branches: [develop]
+    branches: [develop, main]
   workflow_dispatch:
- 
+
 permissions:
   contents: read
- 
+
+concurrency:
+  group: cinepass-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
+    name: Validate and Test CinePass
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
-          node-version: '22'
+          python-version: "3.11"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
           cache: npm
-      - name: Install dependencies
+
+      - name: Install Node Dependencies
         run: npm ci
-      - name: Validate source
+
+      - name: Validate JavaScript
+        run: node --check js/app.js
+
+      - name: Validate Movie JSON
+        run: python -m json.tool data/movies.json > /dev/null
+
+      - name: Run Python Unit Tests
         run: |
-          node --check js/app.js
-          python3 -m json.tool data/movies.json > /dev/null
+          python -m unittest discover \
+            -s tests \
+            -p "test_*.py" \
+            -v
+
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
-      - name: Run browser tests
+
+      - name: Start Local Website
+        run: |
+          nohup python -m http.server 8000 \
+            --directory . > /tmp/cinepass.log 2>&1 &
+
+          for i in {1..15}; do
+            if curl -fsS http://127.0.0.1:8000/; then
+              break
+            fi
+            sleep 2
+          done
+
+          curl --fail http://127.0.0.1:8000/
+
+      - name: Run Browser Tests
+        env:
+          BASE_URL: http://127.0.0.1:8000
         run: npx playwright test
+
+      - name: Upload Playwright Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cinepass-test-reports
+          path: |
+            test-results/
+            playwright-report/
+          if-no-files-found: ignore
