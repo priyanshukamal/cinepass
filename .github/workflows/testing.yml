@@ -1,23 +1,40 @@
+
 name: CinePass Automated Testing
 
 on:
   push:
+    branches: ["main", "develop"]
   pull_request:
+    branches: ["main", "develop"]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   testing:
+    name: Run application checks
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
-      - name: Run CinePass Tests
-        run: |
-          python -m unittest discover -s tests -p "test_*.py" -v
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check JavaScript syntax
+        run: node --check js/app.js
+
+      - name: Validate movie data
+        run: python -m json.tool data/movies.json > /dev/null
+
+      - name: Run Python tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v
