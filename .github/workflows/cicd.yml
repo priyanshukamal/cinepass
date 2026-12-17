@@ -1,213 +1,46 @@
-
-name: CinePass CI CD Pipeline
+name: CinePass PR Checks
 
 on:
-  push:
-    branches:
-      - main
-      - develop
-
   pull_request:
-    branches:
-      - main
-      - develop
-
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: cinepass-production
-  cancel-in-progress: false
+    branches: [develop, main]
 
 jobs:
-  test:
-    name: Test CinePass
+  app:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: "3.11"
+          node-version: 20
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
+      - name: Syntax check
+        run: |
+          for file in js/*.js tests/*.js; do
+            [ -e "$file" ] && node --check "$file"
+          done
 
-      - name: Validate JavaScript
-        run: node --check js/app.js
+      - name: Unit tests
+        run: node tests/unit.js
 
-      - name: Validate movie JSON
-        run: python -m json.tool data/movies.json > /dev/null
+      - name: Install Playwright
+        run: npm i playwright && npx playwright install --with-deps chromium
 
-      - name: Run automated Python tests
-        run: python -m unittest discover -s tests -p "test_*.py" -v
+      - name: Browser smoke test
+        run: |
+          python3 -m http.server 8000 &
+          sleep 2
+          BASE_URL=http://localhost:8000 node tests/smoke.js
 
-  deploy:
-    name: Deploy CinePass to EC2
-    needs: test
-
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-
+  terraform:
     runs-on: ubuntu-latest
-
-    environment:
-      name: production
-      url: ${{ vars.WEBSITE_URL }}
-
-    timeout-minutes: 20
-
-    env:
-      EC2_HOST: ${{ secrets.EC2_HOST }}
-      EC2_USER: ${{ vars.EC2_USER }}
-      EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
-      EC2_KNOWN_HOSTS: ${{ secrets.EC2_SSH_KNOWN_HOSTS }}
-      WEBSITE_URL: ${{ vars.WEBSITE_URL }}
-      RELEASE_ID: ${{ github.sha }}
-
+    defaults:
+      run:
+        working-directory: infra
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Check deployment settings
-        run: |
-          set -e
-          test -n "$EC2_HOST" || (echo "EC2_HOST secret is missing" && exit 1)
-          test -n "$EC2_USER" || (echo "EC2_USER variable is missing" && exit 1)
-          test -n "$EC2_SSH_KEY" || (echo "EC2_SSH_KEY secret is missing" && exit 1)
-          test -n "$EC2_KNOWN_HOSTS" || (echo "EC2_SSH_KNOWN_HOSTS secret is missing" && exit 1)
-          test -n "$WEBSITE_URL" || (echo "WEBSITE_URL variable is missing" && exit 1)
-
-      - name: Prepare SSH
-        run: |
-          set -e
-          mkdir -p "$RUNNER_TEMP/cinepass-ssh"
-          chmod 700 "$RUNNER_TEMP/cinepass-ssh"
-
-          printf '%s\n' "$EC2_SSH_KEY" > "$RUNNER_TEMP/cinepass-ssh/key"
-          printf '%s\n' "$EC2_KNOWN_HOSTS" > "$RUNNER_TEMP/cinepass-ssh/known_hosts"
-
-          chmod 600 "$RUNNER_TEMP/cinepass-ssh/key"
-          chmod 600 "$RUNNER_TEMP/cinepass-ssh/known_hosts"
-
-      - name: Package website
-        run: |
-          set -e
-          tar -czf "$RUNNER_TEMP/cinepass.tar.gz" \
-            index.html css js data
-
-      - name: Upload website to EC2
-        run: |
-          set -e
-          scp \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$RUNNER_TEMP/cinepass-ssh/known_hosts" \
-            -i "$RUNNER_TEMP/cinepass-ssh/key" \
-            "$RUNNER_TEMP/cinepass.tar.gz" \
-            "$EC2_USER@$EC2_HOST:/tmp/cinepass-$RELEASE_ID.tar.gz"
-
-      - name: Activate deployment
-        id: activate
-        run: |
-          set -e
-
-          ssh \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$RUNNER_TEMP/cinepass-ssh/known_hosts" \
-            -i "$RUNNER_TEMP/cinepass-ssh/key" \
-            "$EC2_USER@$EC2_HOST" \
-            "bash -s -- '$RELEASE_ID'" <<'REMOTE'
-
-          set -euo pipefail
-
-          RELEASE_ID="$1"
-          WEB_ROOT="/usr/share/nginx/html"
-          BACKUP="/opt/cinepass/previous"
-          STAGING="/opt/cinepass/staging-$RELEASE_ID"
-          ARCHIVE="/tmp/cinepass-$RELEASE_ID.tar.gz"
-
-          sudo mkdir -p /opt/cinepass
-          sudo mkdir -p "$WEB_ROOT"
-
-          sudo rm -rf "$STAGING"
-          sudo mkdir -p "$STAGING"
-
-          sudo tar -xzf "$ARCHIVE" -C "$STAGING"
-
-          sudo test -f "$STAGING/index.html"
-          sudo test -f "$STAGING/data/movies.json"
-
-          sudo nginx -t
-
-          sudo rm -rf "$BACKUP"
-          sudo mv "$WEB_ROOT" "$BACKUP"
-
-          if ! sudo mv "$STAGING" "$WEB_ROOT"; then
-            sudo mv "$BACKUP" "$WEB_ROOT"
-            exit 1
-          fi
-
-          if ! sudo systemctl reload nginx; then
-            sudo rm -rf "$WEB_ROOT"
-            sudo mv "$BACKUP" "$WEB_ROOT"
-            sudo systemctl reload nginx || true
-            exit 1
-          fi
-
-          if ! curl -fsS --retry 5 --retry-delay 2 http://127.0.0.1/ > /dev/null; then
-            sudo rm -rf "$WEB_ROOT"
-            sudo mv "$BACKUP" "$WEB_ROOT"
-            sudo systemctl reload nginx || true
-            exit 1
-          fi
-
-          echo "Deployment activated successfully."
-
-          REMOTE
-
-          echo "activated=true" >> "$GITHUB_OUTPUT"
-
-      - name: Verify public website
-        run: |
-          set -e
-          curl -fsS --retry 5 --retry-delay 2 "$WEBSITE_URL/" > /dev/null
-          curl -fsS "$WEBSITE_URL/data/movies.json" > /dev/null
-          echo "Public website verification passed."
-
-      - name: Roll back deployment if verification fails
-        if: ${{ failure() && steps.activate.outcome == 'success' }}
-        run: |
-          ssh \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$RUNNER_TEMP/cinepass-ssh/known_hosts" \
-            -i "$RUNNER_TEMP/cinepass-ssh/key" \
-            "$EC2_USER@$EC2_HOST" <<'REMOTE'
-
-          set -euo pipefail
-
-          WEB_ROOT="/usr/share/nginx/html"
-          BACKUP="/opt/cinepass/previous"
-
-          sudo test -d "$BACKUP"
-          sudo rm -rf /opt/cinepass/failed
-          sudo mv "$WEB_ROOT" /opt/cinepass/failed
-          sudo mv "$BACKUP" "$WEB_ROOT"
-
-          sudo nginx -t
-          sudo systemctl reload nginx
-          curl -fsS http://127.0.0.1/ > /dev/null
-
-          echo "Previous release restored."
-
-          REMOTE
-
-      - name: Clean up SSH files
-        if: always()
-        run: |
-          rm -rf "$RUNNER_TEMP/cinepass-ssh"
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: Terraform init (no backend)
+        run: terraform init -backend=false
+      - name: Terraform validate
+        run: terraform validate
